@@ -28,17 +28,17 @@
 
 ### 2. 选择脚本版本
 
-#### ✅ 稳定版
+#### ✅ 稳定版 — v8.3.2
 
-适合只需要稳定、可靠全量导出的用户。
+适合需要按对话勾选导出或全量稳定导出的用户。
 
 **[安装稳定版](https://raw.githubusercontent.com/zjt666666zjt/ChatGPT_Exporter/main/chatgpt-exporter.user.js)**
 
 文件：[`chatgpt-exporter.user.js`](https://github.com/zjt666666zjt/ChatGPT_Exporter/blob/main/chatgpt-exporter.user.js)
 
-稳定版继续保持原有逻辑；2026 年 8 月这一轮维护 **没有修改稳定版代码**。
+稳定版保留可勾选对话列表与经典导出界面，并已完成 XSS 防护、文件名安全、多模态会话解析、分页容错与性能优化加固。
 
-#### 🧪 Beta 版 — v1.1.0-beta.3
+#### 🧪 Beta 版 — v1.1.0-beta.4
 
 适合需要 Projects、最近 N 条、团队空间增强、HTML 优化和大批量导出容错的用户。
 
@@ -177,17 +177,17 @@ Common choices:
 
 ### 2. Choose a script version
 
-#### ✅ Stable
+#### ✅ Stable — v8.3.2
 
-Recommended for users who only need reliable full-history export.
+Recommended for users who want per-conversation selection or reliable full-history export.
 
 **[Install Stable](https://raw.githubusercontent.com/zjt666666zjt/ChatGPT_Exporter/main/chatgpt-exporter.user.js)**
 
 File: [`chatgpt-exporter.user.js`](https://github.com/zjt666666zjt/ChatGPT_Exporter/blob/main/chatgpt-exporter.user.js)
 
-The stable script keeps its existing behavior. The August 2026 maintenance cycle **did not modify the stable userscript**.
+The stable script preserves its conversation-picker workflow and classic theme, hardened with XSS protection, safe archive filenames, multimodal/thread parsing, resilient pagination, and observer optimizations.
 
-#### 🧪 Beta — v1.1.0-beta.3
+#### 🧪 Beta — v1.1.0-beta.4
 
 Recommended for Projects support, recent-N export, enhanced workspace handling, improved HTML output, and better reliability during large exports.
 
