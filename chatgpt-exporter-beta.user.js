@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT Universal Exporter Enhanced Beta
 // @namespace    https://github.com/zjt666666zjt/ChatGPT_Exporter
-// @version      1.1.0-beta.3
+// @version      1.1.0-beta.4
 // @description  Export ChatGPT conversations and Projects to ZIP as JSON, Markdown, and readable HTML with adaptive retry and failure reports.
 // @match        https://chatgpt.com/*
 // @match        https://chat.openai.com/*
@@ -11,6 +11,7 @@
 // @downloadURL  https://raw.githubusercontent.com/zjt666666zjt/ChatGPT_Exporter/main/chatgpt-exporter-beta.user.js
 // @updateURL    https://raw.githubusercontent.com/zjt666666zjt/ChatGPT_Exporter/main/chatgpt-exporter-beta.user.js
 // @grant        none
+// @noframes
 // @license      MIT
 // @run-at       document-start
 // ==/UserScript==
@@ -18,13 +19,18 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.1.0-beta.3';
+    if (window.top !== window.self) return;
+
+    const VERSION = '1.1.0-beta.4';
     const PAGE_LIMIT = 100;
     const BASE_DELAY = 650;
     const JITTER = 350;
     const RETRY_BASE_DELAY = 2000;
     const MAX_RETRY_DELAY = 60000;
     const MAX_RETRIES = 5;
+    const REQUEST_TIMEOUT_MS = 30000;
+    const RESERVED_WIN_NAMES = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
+    const UTF8_ENCODER = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
 
     let accessToken = null;
     const capturedWorkspaceIds = new Set();
@@ -32,11 +38,61 @@
     let nextRequestAt = 0;
 
     const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-    const sanitizeFilename = value => String(value || 'Untitled')
-        .replace(/[\/\\?%*:|"<>\x00-\x1F]/g, '-')
-        .replace(/\s+/g, ' ')
-        .trim()
-        .slice(0, 160) || 'Untitled';
+
+    function sanitizeFilename(value, fallback = 'Untitled', maxBytes = 150) {
+        let cleaned = String(value == null ? '' : value)
+            .replace(/[\x00-\x1F\x7F\/\\?%*:|"<>]/g, '-')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .replace(/^\.+/, '_')
+            .replace(/[\s.]+$/, '');
+
+        if (!cleaned || cleaned === '.' || cleaned === '..') cleaned = fallback;
+
+        let out = '';
+        let bytes = 0;
+        for (const ch of cleaned) {
+            const chBytes = UTF8_ENCODER ? UTF8_ENCODER.encode(ch).length : (ch.codePointAt(0) > 0x7F ? 3 : 1);
+            if (bytes + chBytes > maxBytes) break;
+            out += ch;
+            bytes += chBytes;
+        }
+        out = out.replace(/[\s.]+$/, '');
+        if (!out || out === '.' || out === '..') out = fallback;
+        if (RESERVED_WIN_NAMES.test(out)) out = `_${out}`;
+        return out;
+    }
+
+    function toTimestampMs(value) {
+        if (value == null || value === '') return null;
+        if (typeof value === 'number') {
+            if (!Number.isFinite(value) || value <= 0) return null;
+            return value > 1e12 ? value : value * 1000;
+        }
+        if (typeof value === 'string') {
+            const trimmed = value.trim();
+            if (!trimmed) return null;
+            if (/^\d+(\.\d+)?$/.test(trimmed)) {
+                const num = Number(trimmed);
+                if (!Number.isFinite(num) || num <= 0) return null;
+                return num > 1e12 ? num : num * 1000;
+            }
+            const parsed = Date.parse(trimmed);
+            return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+        }
+        return null;
+    }
+
+    function formatLocaleDate(value) {
+        const ms = toTimestampMs(value);
+        return ms != null ? new Date(ms).toLocaleString() : '';
+    }
+
+    function formatFileStamp(value) {
+        const ms = toTimestampMs(value);
+        const date = ms != null ? new Date(ms) : new Date();
+        return `${date.getFullYear()}${String(date.getMonth() + 1).padStart(2, '0')}${String(date.getDate()).padStart(2, '0')}_${String(date.getHours()).padStart(2, '0')}${String(date.getMinutes()).padStart(2, '0')}${String(date.getSeconds()).padStart(2, '0')}`;
+    }
 
     const ICON_DOWNLOAD = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z"></path></svg>`;
     const ICON_SPINNER = `<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="2" fill="none" opacity="0.25"></circle><path d="M21 12a9 9 0 0 0-9-9" stroke="currentColor" stroke-width="2" stroke-linecap="round" fill="none"></path></svg>`;
@@ -48,11 +104,12 @@
         if (typeof rawFetch !== 'function') return;
         window.fetch = function (resource, options) {
             try {
-                const requestUrl = resource instanceof Request ? resource.url : String(resource || '');
+                const isReq = typeof Request !== 'undefined' && resource instanceof Request;
+                const requestUrl = isReq ? resource.url : (resource instanceof URL ? resource.href : String(resource || ''));
                 const url = new URL(requestUrl, location.href);
                 if (url.origin === location.origin) {
                     const candidates = [];
-                    if (resource instanceof Request) candidates.push(resource.headers);
+                    if (isReq) candidates.push(resource.headers);
                     if (options && options.headers) candidates.push(options.headers);
                     for (const headersLike of candidates) captureHeaders(headersLike);
                 }
@@ -88,25 +145,48 @@
         if (workspaceId) capturedWorkspaceIds.add(String(workspaceId));
     }
 
-    async function ensureAccessToken() {
-        if (accessToken) return accessToken;
+    async function fetchWithTimeout(input, init = {}, timeoutMs = REQUEST_TIMEOUT_MS) {
+        if (typeof AbortController === 'undefined') return fetch(input, init);
+        const controller = new AbortController();
+        const upstreamSignal = init && init.signal;
+        if (upstreamSignal) {
+            if (upstreamSignal.aborted) controller.abort();
+            else upstreamSignal.addEventListener('abort', () => controller.abort(), { once: true });
+        }
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
         try {
-            const response = await fetch('/api/auth/session?unstable_client=true');
+            return await fetch(input, { ...init, signal: controller.signal });
+        } finally {
+            clearTimeout(timer);
+        }
+    }
+
+    async function refreshAccessToken() {
+        try {
+            const response = await fetchWithTimeout('/api/auth/session?unstable_client=true', {}, 15000);
             if (response.ok) {
                 const session = await response.json();
-                if (session && session.accessToken) {
-                    accessToken = session.accessToken;
+                if (session && typeof session.accessToken === 'string' && session.accessToken.trim()) {
+                    accessToken = session.accessToken.trim();
                     return accessToken;
                 }
             }
         } catch (_) {}
+        return null;
+    }
+
+    async function ensureAccessToken() {
+        if (accessToken) return accessToken;
+        const token = await refreshAccessToken();
+        if (token) return token;
         alert('无法获取 Access Token。请刷新 ChatGPT，打开任意一个对话后再试。');
         return null;
     }
 
     function getOaiDeviceId() {
         const match = document.cookie.match(/(?:^|;\s*)oai-did=([^;]+)/);
-        return match ? decodeURIComponent(match[1]) : null;
+        if (!match) return null;
+        try { return decodeURIComponent(match[1]); } catch (_) { return match[1]; }
     }
 
     function buildHeaders(workspaceId) {
@@ -135,13 +215,27 @@
 
     async function fetchWithRetry(input, init = {}, retries = MAX_RETRIES) {
         let attempt = 0;
+        let retriedAuth = false;
+        let currentInit = init;
         while (true) {
             await paceRequest();
             try {
-                const response = await fetch(input, init);
+                const response = await fetchWithTimeout(input, currentInit);
                 if (response.ok) {
                     adaptiveDelay = Math.max(BASE_DELAY, adaptiveDelay * 0.92);
                     return response;
+                }
+
+                if (response.status === 401 && !retriedAuth && currentInit && currentInit.headers) {
+                    retriedAuth = true;
+                    const refreshed = await refreshAccessToken();
+                    if (refreshed) {
+                        currentInit = {
+                            ...currentInit,
+                            headers: { ...currentInit.headers, Authorization: `Bearer ${refreshed}` }
+                        };
+                        continue;
+                    }
                 }
 
                 const retryable = [408, 425, 429, 500, 502, 503, 504].includes(response.status);
@@ -176,6 +270,42 @@
         }
     }
 
+    function wrapCodeFence(code, lang = '') {
+        const text = String(code == null ? '' : code);
+        let maxTicks = 0;
+        const matches = text.match(/`+/g);
+        if (matches) {
+            for (const match of matches) {
+                if (match.length > maxTicks) maxTicks = match.length;
+            }
+        }
+        const fence = '`'.repeat(Math.max(3, maxTicks + 1));
+        const safeLang = String(lang || '').replace(/[\r\n`]/g, '').trim();
+        return `${fence}${safeLang}\n${text.replace(/\n$/, '')}\n${fence}`;
+    }
+
+    function closeUnclosedFence(markdown) {
+        const lines = String(markdown || '').replace(/\r\n?/g, '\n').split('\n');
+        let openChar = '';
+        let openLen = 0;
+        for (const line of lines) {
+            if (!openChar) {
+                const m = line.match(/^\s{0,3}(`{3,}|~{3,})([^\n]*)$/);
+                if (m && (m[1][0] !== '`' || !m[2].includes('`'))) {
+                    openChar = m[1][0];
+                    openLen = m[1].length;
+                }
+            } else {
+                const closeRe = new RegExp(`^\\s{0,3}${openChar}{${openLen},}\\s*$`);
+                if (closeRe.test(line)) {
+                    openChar = '';
+                    openLen = 0;
+                }
+            }
+        }
+        return openChar ? `${markdown}\n${openChar.repeat(openLen)}` : markdown;
+    }
+
     function partToText(part) {
         if (typeof part === 'string') return part;
         if (part == null) return '';
@@ -183,7 +313,22 @@
         if (typeof part === 'object') {
             if (typeof part.text === 'string') return part.text;
             if (typeof part.content === 'string') return part.content;
-            if (typeof part.asset_pointer === 'string') return `[Image: ${part.asset_pointer}]`;
+            if (part.content_type === 'audio_asset_pointer' && typeof part.asset_pointer === 'string') {
+                return `[Audio: ${part.asset_pointer}]`;
+            }
+            if (part.content_type === 'video_container_asset_pointer' && typeof part.asset_pointer === 'string') {
+                return `[Video: ${part.asset_pointer}]`;
+            }
+            if (part.content_type === 'real_time_user_audio_video_asset_pointer') {
+                const ptr = (part.audio_asset_pointer && part.audio_asset_pointer.asset_pointer)
+                    || (part.video_container_asset_pointer && part.video_container_asset_pointer.asset_pointer)
+                    || 'realtime-media';
+                return `[Media: ${ptr}]`;
+            }
+            if (typeof part.asset_pointer === 'string') {
+                const prompt = part.metadata && part.metadata.dalle && part.metadata.dalle.prompt;
+                return prompt ? `[Image: ${part.asset_pointer} | Prompt: ${prompt}]` : `[Image: ${part.asset_pointer}]`;
+            }
             if (typeof part.url === 'string') return `[Attachment: ${part.url}]`;
         }
         return '';
@@ -192,51 +337,129 @@
     function messageText(message) {
         const content = message && message.content;
         if (!content) return '';
-        if (Array.isArray(content.parts)) return content.parts.map(partToText).filter(Boolean).join('\n');
-        if (typeof content.text === 'string') return content.text;
-        return '';
+        const ctype = content.content_type;
+        let body = '';
+
+        if (ctype === 'code' && typeof content.text === 'string') {
+            body = content.text.trim() ? wrapCodeFence(content.text, content.language || 'text') : '';
+        } else if (ctype === 'execution_output' && typeof content.text === 'string') {
+            body = content.text.trim() ? wrapCodeFence(content.text, 'output') : '';
+        } else if (ctype === 'thoughts' && Array.isArray(content.thoughts)) {
+            body = content.thoughts
+                .map(t => {
+                    if (!t) return '';
+                    const summary = typeof t.summary === 'string' && t.summary.trim() ? `: ${t.summary.trim()}` : '';
+                    const detail = typeof t.content === 'string' ? t.content.trim() : '';
+                    if (!summary && !detail) return '';
+                    return detail
+                        ? `> **[Thought${summary}]**\n> ${detail.replace(/\r?\n/g, '\n> ')}`
+                        : `> **[Thought${summary}]**`;
+                })
+                .filter(Boolean)
+                .join('\n\n');
+        } else if (ctype === 'reasoning_recap' && typeof content.content === 'string') {
+            body = content.content.trim() ? `*${content.content.trim()}*` : '';
+        } else if (ctype === 'tether_quote') {
+            const header = [content.title ? `**${content.title}**` : '', content.url ? `(${content.url})` : ''].filter(Boolean).join(' ');
+            const quote = typeof content.text === 'string' ? content.text.trim() : '';
+            body = [header, quote].filter(Boolean).map(line => `> ${line.replace(/\r?\n/g, '\n> ')}`).join('\n');
+        } else if (ctype === 'tether_browsing_display') {
+            body = String(content.result || content.summary || '').trim();
+        } else if (Array.isArray(content.parts)) {
+            body = content.parts.map(partToText).filter(Boolean).join('\n');
+        } else if (typeof content.text === 'string') {
+            body = content.text;
+        } else if (typeof content.content === 'string') {
+            body = content.content;
+        }
+
+        const attachments = message && message.metadata && message.metadata.attachments;
+        if (Array.isArray(attachments) && attachments.length) {
+            const attNotes = [];
+            for (const att of attachments) {
+                const name = att && (att.name || att.id);
+                if (name && !body.includes(String(name))) {
+                    attNotes.push(`[Attachment: ${name}]`);
+                }
+            }
+            if (attNotes.length) {
+                body = body ? `${body}\n${attNotes.join('\n')}` : attNotes.join('\n');
+            }
+        }
+        return body;
+    }
+
+    function selectConversationNodes(mapping, currentNode) {
+        if (currentNode && mapping[currentNode]) {
+            const chain = [];
+            const seen = new Set();
+            let nodeId = currentNode;
+            while (nodeId && mapping[nodeId] && !seen.has(nodeId)) {
+                seen.add(nodeId);
+                chain.push(mapping[nodeId]);
+                nodeId = mapping[nodeId].parent;
+            }
+            chain.reverse();
+            return chain;
+        }
+
+        const keys = Object.keys(mapping);
+        if (!keys.length) return [];
+
+        const roots = keys.filter(k => {
+            const node = mapping[k];
+            return node && (!node.parent || !mapping[node.parent]);
+        });
+
+        if (roots.length === 1) {
+            const forward = [];
+            const seen = new Set();
+            let curr = mapping[roots[0]];
+            while (curr && !seen.has(curr.id || curr)) {
+                seen.add(curr.id || curr);
+                forward.push(curr);
+                const children = Array.isArray(curr.children) ? curr.children.filter(cid => mapping[cid] && !seen.has(cid)) : [];
+                curr = children.length ? mapping[children[children.length - 1]] : null;
+            }
+            if (forward.some(n => n && n.message)) return forward;
+        }
+
+        return Object.values(mapping).slice().sort((a, b) => {
+            const ta = toTimestampMs(a?.message?.create_time) ?? Number.MAX_SAFE_INTEGER;
+            const tb = toTimestampMs(b?.message?.create_time) ?? Number.MAX_SAFE_INTEGER;
+            return ta - tb;
+        });
     }
 
     function parseConversation(convData) {
-        const mapping = convData.mapping || {};
-        const selected = [];
-        const currentNode = convData.current_node;
-
-        if (currentNode && mapping[currentNode]) {
-            let nodeId = currentNode;
-            const seen = new Set();
-            while (nodeId && mapping[nodeId] && !seen.has(nodeId)) {
-                seen.add(nodeId);
-                selected.push(mapping[nodeId]);
-                nodeId = mapping[nodeId].parent;
-            }
-            selected.reverse();
-        } else {
-            selected.push(...Object.values(mapping));
-            selected.sort((a, b) => ((a?.message?.create_time || 0) - (b?.message?.create_time || 0)));
-        }
+        const mapping = (convData && convData.mapping) || {};
+        const selected = selectConversationNodes(mapping, convData && convData.current_node);
 
         const messages = [];
         for (const node of selected) {
             const message = node && node.message;
-            const role = message && message.author && message.author.role;
-            if (role !== 'user' && role !== 'assistant') continue;
+            if (!message) continue;
+            if (message.metadata && message.metadata.is_visually_hidden_from_conversation) continue;
+            const role = message.author && message.author.role;
+            const ctype = message.content && message.content.content_type;
+            const allowedTool = role === 'tool' && (ctype === 'execution_output' || ctype === 'tether_quote');
+            if (role !== 'user' && role !== 'assistant' && !allowedTool) continue;
             const content = messageText(message);
-            if (!content.trim()) continue;
+            if (!content || !content.trim()) continue;
             messages.push({
                 role,
                 content,
                 createTime: message.create_time || null,
-                model: (message.metadata && message.metadata.model_slug) || ''
+                model: (message.metadata && (message.metadata.model_slug || message.metadata.default_model_slug)) || ''
             });
         }
 
         return {
-            title: convData.title || 'Untitled Conversation',
-            createTime: convData.create_time || null,
-            updateTime: convData.update_time || null,
-            conversationId: convData.conversation_id || convData.id || '',
-            model: convData.default_model_slug || '',
+            title: (convData && convData.title) || 'Untitled Conversation',
+            createTime: (convData && convData.create_time) || null,
+            updateTime: (convData && convData.update_time) || null,
+            conversationId: (convData && (convData.conversation_id || convData.id)) || '',
+            model: (convData && convData.default_model_slug) || '',
             messages
         };
     }
@@ -252,43 +475,73 @@
 
     function safeUrl(raw) {
         try {
-            const value = String(raw || '').trim().replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;/g, "'");
-            const url = new URL(value, 'https://chatgpt.com/');
+            const decoded = String(raw || '')
+                .trim()
+                .replace(/&amp;/g, '&')
+                .replace(/&quot;/g, '"')
+                .replace(/&#39;/g, "'")
+                .replace(/&lt;/g, '<')
+                .replace(/&gt;/g, '>');
+            if (!decoded || /^[\x00-\x20]*(?:javascript|vbscript|data|file|blob):/i.test(decoded)) return '#';
+            if (decoded.startsWith('#')) return escapeHtml(decoded);
+            const url = new URL(decoded, 'https://chatgpt.com/');
             if (!['http:', 'https:', 'mailto:'].includes(url.protocol)) return '#';
-            return escapeHtml(value);
+            return escapeHtml(url.href);
         } catch (_) {
             return '#';
         }
     }
 
+    function applyInlineEmphasis(escapedText) {
+        let text = escapedText;
+        text = text.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+        text = text.replace(/(^|[^\w])__([^_\n]+)__(?![\w])/g, '$1<strong>$2</strong>');
+        text = text.replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
+        text = text.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>');
+        text = text.replace(/(^|[^\w])_([^_\n]+)_(?![\w])/g, '$1<em>$2</em>');
+        return text;
+    }
+
     function renderInlineMarkdown(input) {
-        let text = String(input || '');
+        let text = String(input == null ? '' : input).replace(/\x00/g, '');
         const tokens = [];
         const token = html => {
             const id = tokens.length;
             tokens.push(html);
-            return `§§UETOKEN${id}§§`;
+            return `\x00UETOKEN_${id}\x00`;
         };
 
-        text = text.replace(/`([^`\n]+)`/g, (_, code) => token(`<code>${escapeHtml(code)}</code>`));
-        text = text.replace(/\$([^$\n]+)\$/g, (_, math) => token(`<span class="math-inline">${escapeHtml(math)}</span>`));
+        text = text.replace(/(`+)([^\n]*?)\1/g, (_, _ticks, code) => token(`<code>${escapeHtml(code)}</code>`));
+        text = text.replace(/\\\(([^\n]+?)\\\)/g, (_, math) => token(`<span class="math-inline">${escapeHtml(math)}</span>`));
+        text = text.replace(/(^|[^$\\])\$(?!\s)([^$\n]*?[^\s$\\])\$(?![0-9$])/g, (_, prefix, math) => `${prefix}${token(`<span class="math-inline">${escapeHtml(math)}</span>`)}`);
+        text = text.replace(/(^|[^$\\])\$([^\s$\\])\$(?![0-9$])/g, (_, prefix, math) => `${prefix}${token(`<span class="math-inline">${escapeHtml(math)}</span>`)}`);
         text = escapeHtml(text);
         text = text.replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+&quot;.*?&quot;)?\)/g, (_, alt, url) => token(`<img src="${safeUrl(url)}" alt="${alt}" loading="lazy">`));
-        text = text.replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+&quot;.*?&quot;)?\)/g, (_, label, url) => token(`<a href="${safeUrl(url)}" target="_blank" rel="noreferrer noopener">${label}</a>`));
-        text = text.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-        text = text.replace(/__([^_]+)__/g, '<strong>$1</strong>');
-        text = text.replace(/~~([^~]+)~~/g, '<del>$1</del>');
-        text = text.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>');
-        text = text.replace(/(^|[^_])_([^_\n]+)_/g, '$1<em>$2</em>');
-        text = text.replace(/§§UETOKEN(\d+)§§/g, (_, index) => tokens[Number(index)] || '');
+        text = text.replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+&quot;.*?&quot;)?\)/g, (_, label, url) => token(`<a href="${safeUrl(url)}" target="_blank" rel="noreferrer noopener">${applyInlineEmphasis(label)}</a>`));
+        text = applyInlineEmphasis(text);
+        text = text.replace(/\x00UETOKEN_(\d+)\x00/g, (_, index) => tokens[Number(index)] || '');
         return text;
     }
 
     function splitTableRow(line) {
         let value = String(line || '').trim();
         if (value.startsWith('|')) value = value.slice(1);
-        if (value.endsWith('|')) value = value.slice(0, -1);
-        return value.split('|').map(cell => cell.trim());
+        if (value.endsWith('|') && !value.endsWith('\\|')) value = value.slice(0, -1);
+        const cells = [];
+        let current = '';
+        for (let idx = 0; idx < value.length; idx++) {
+            if (value[idx] === '\\' && idx + 1 < value.length && value[idx + 1] === '|') {
+                current += '|';
+                idx++;
+            } else if (value[idx] === '|') {
+                cells.push(current.trim());
+                current = '';
+            } else {
+                current += value[idx];
+            }
+        }
+        cells.push(current.trim());
+        return cells;
     }
 
     function isTableSeparator(line) {
@@ -296,7 +549,7 @@
         return cells.length > 0 && cells.every(cell => /^:?-{3,}:?$/.test(cell));
     }
 
-    function renderMarkdownToHtml(markdown) {
+    function renderMarkdownToHtml(markdown, depth = 0) {
         const lines = String(markdown || '').replace(/\r\n?/g, '\n').split('\n');
         const out = [];
         let i = 0;
@@ -305,21 +558,34 @@
             const line = lines[i];
             if (!line.trim()) { i++; continue; }
 
-            const fence = line.match(/^```([^\s`]*)\s*$/);
-            if (fence) {
-                const language = escapeHtml(fence[1] || 'text');
+            const fence = line.match(/^\s{0,3}(`{3,}|~{3,})([^\n]*)$/);
+            if (fence && (fence[1][0] !== '`' || !fence[2].includes('`'))) {
+                const fenceChar = fence[1][0];
+                const fenceLen = fence[1].length;
+                const info = fence[2].trim().split(/\s+/)[0] || 'text';
+                const language = escapeHtml(info);
+                const closeRe = new RegExp(`^\\s{0,3}${fenceChar}{${fenceLen},}\\s*$`);
                 const code = [];
                 i++;
-                while (i < lines.length && !/^```\s*$/.test(lines[i])) code.push(lines[i++]);
+                while (i < lines.length && !closeRe.test(lines[i])) code.push(lines[i++]);
                 if (i < lines.length) i++;
                 out.push(`<pre><code class="language-${language}">${escapeHtml(code.join('\n'))}</code></pre>`);
                 continue;
             }
 
-            if (/^\$\$\s*$/.test(line)) {
+            const singleLineMath = line.match(/^\s*(?:\$\$(.+)\$\$|\\\[(.+)\\\])\s*$/);
+            if (singleLineMath) {
+                out.push(`<div class="math-block">${escapeHtml((singleLineMath[1] || singleLineMath[2] || '').trim())}</div>`);
+                i++;
+                continue;
+            }
+
+            if (/^\s*(?:\$\$|\\\[)\s*$/.test(line)) {
+                const isBracket = line.includes('\\[');
+                const closeMathRe = isBracket ? /^\s*\\\]\s*$/ : /^\s*\$\$\s*$/;
                 const math = [];
                 i++;
-                while (i < lines.length && !/^\$\$\s*$/.test(lines[i])) math.push(lines[i++]);
+                while (i < lines.length && !closeMathRe.test(lines[i])) math.push(lines[i++]);
                 if (i < lines.length) i++;
                 out.push(`<div class="math-block">${escapeHtml(math.join('\n'))}</div>`);
                 continue;
@@ -351,7 +617,10 @@
             if (/^>\s?/.test(line)) {
                 const quote = [];
                 while (i < lines.length && /^>\s?/.test(lines[i])) quote.push(lines[i++].replace(/^>\s?/, ''));
-                out.push(`<blockquote>${renderMarkdownToHtml(quote.join('\n'))}</blockquote>`);
+                const inner = depth < 8
+                    ? renderMarkdownToHtml(quote.join('\n'), depth + 1)
+                    : `<p>${quote.map(renderInlineMarkdown).join('<br>')}</p>`;
+                out.push(`<blockquote>${inner}</blockquote>`);
                 continue;
             }
 
@@ -373,7 +642,7 @@
             i++;
             while (i < lines.length && lines[i].trim()) {
                 const next = lines[i];
-                if (/^```/.test(next) || /^\$\$\s*$/.test(next) || /^(#{1,6})\s+/.test(next) || /^>\s?/.test(next) || /^\s*[-+*]\s+/.test(next) || /^\s*\d+[.)]\s+/.test(next)) break;
+                if (/^\s{0,3}(`{3,}|~{3,})/.test(next) || /^\s*(?:\$\$|\\\[)/.test(next) || /^(#{1,6})\s+/.test(next) || /^>\s?/.test(next) || /^\s*[-+*]\s+/.test(next) || /^\s*\d+[.)]\s+/.test(next) || /^\s*([-*_])(?:\s*\1){2,}\s*$/.test(next)) break;
                 if (i + 1 < lines.length && next.includes('|') && isTableSeparator(lines[i + 1])) break;
                 paragraph.push(next);
                 i++;
@@ -386,16 +655,19 @@
 
     function convertToMarkdown(convData) {
         const parsed = parseConversation(convData);
-        let md = `# ${parsed.title}\n\n`;
-        md += `**Conversation ID:** \`${parsed.conversationId || 'Unknown'}\`\n\n`;
+        const created = formatLocaleDate(parsed.createTime);
+        const updated = formatLocaleDate(parsed.updateTime);
+        let md = `# ${String(parsed.title || 'Untitled Conversation').replace(/\r?\n/g, ' ')}\n\n`;
+        md += `**Conversation ID:** \`${String(parsed.conversationId || 'Unknown').replace(/`/g, '')}\`\n\n`;
         if (parsed.model) md += `**Model:** ${parsed.model}\n\n`;
-        if (parsed.createTime) md += `**Created:** ${new Date(parsed.createTime * 1000).toLocaleString()}\n\n`;
-        if (parsed.updateTime) md += `**Last Updated:** ${new Date(parsed.updateTime * 1000).toLocaleString()}\n\n`;
+        if (created) md += `**Created:** ${created}\n\n`;
+        if (updated) md += `**Last Updated:** ${updated}\n\n`;
         md += '---\n\n';
         parsed.messages.forEach((message, index) => {
-            const role = message.role === 'user' ? '👤 User' : '🤖 Assistant';
-            const time = message.createTime ? ` (${new Date(message.createTime * 1000).toLocaleString()})` : '';
-            md += `## ${role}${time}\n\n${message.content}\n\n`;
+            const role = message.role === 'user' ? '👤 User' : message.role === 'tool' ? '🛠️ Tool' : '🤖 Assistant';
+            const formattedTime = formatLocaleDate(message.createTime);
+            const time = formattedTime ? ` (${formattedTime})` : '';
+            md += `## ${role}${time}\n\n${closeUnclosedFence(message.content)}\n\n`;
             if (index < parsed.messages.length - 1) md += '---\n\n';
         });
         return md;
@@ -403,16 +675,18 @@
 
     function convertToHTML(convData) {
         const parsed = parseConversation(convData);
+        const created = formatLocaleDate(parsed.createTime);
         const metadata = [
             `ID: ${escapeHtml(parsed.conversationId || 'Unknown')}`,
             parsed.model ? `Model: ${escapeHtml(parsed.model)}` : '',
-            parsed.createTime ? `Created: ${escapeHtml(new Date(parsed.createTime * 1000).toLocaleString())}` : ''
+            created ? `Created: ${escapeHtml(created)}` : ''
         ].filter(Boolean).join(' · ');
 
         const messages = parsed.messages.map(message => {
-            const roleLabel = message.role === 'user' ? 'User' : 'Assistant';
-            const timestamp = message.createTime ? new Date(message.createTime * 1000).toLocaleString() : '';
-            return `<article class="message ${message.role}"><header><strong>${roleLabel}</strong>${timestamp ? `<time>${escapeHtml(timestamp)}</time>` : ''}</header><div class="message-content">${renderMarkdownToHtml(message.content)}</div></article>`;
+            const safeRole = message.role === 'user' ? 'user' : message.role === 'tool' ? 'tool' : 'assistant';
+            const roleLabel = safeRole === 'user' ? 'User' : safeRole === 'tool' ? 'Tool' : 'Assistant';
+            const timestamp = formatLocaleDate(message.createTime);
+            return `<article class="message ${safeRole}"><header><strong>${roleLabel}</strong>${timestamp ? `<time>${escapeHtml(timestamp)}</time>` : ''}</header><div class="message-content">${renderMarkdownToHtml(message.content)}</div></article>`;
         }).join('\n');
 
         return `<!doctype html>
@@ -428,12 +702,25 @@
 <body><main class="page"><header class="top"><h1>${escapeHtml(parsed.title)}</h1><div class="meta">${metadata}</div></header><section class="conversation">${messages}</section></main></body></html>`;
     }
 
-    function generateUniqueFilename(convData, extension) {
-        const title = sanitizeFilename(convData.title || 'Untitled Conversation');
-        const id = sanitizeFilename(convData.conversation_id || convData.id || Math.random().toString(36).slice(2, 10));
-        const date = convData.create_time ? new Date(convData.create_time * 1000) : new Date();
-        const stamp = `${date.getFullYear()}${String(date.getMonth() + 1).padStart(2, '0')}${String(date.getDate()).padStart(2, '0')}_${String(date.getHours()).padStart(2, '0')}${String(date.getMinutes()).padStart(2, '0')}${String(date.getSeconds()).padStart(2, '0')}`;
-        return `${title}_${id}_${stamp}.${extension}`;
+    function generateBaseStem(convData, fallbackId = '') {
+        let rawTitle = convData && convData.title;
+        if (!rawTitle || String(rawTitle).trim().toLowerCase() === 'new chat') {
+            rawTitle = 'Untitled Conversation';
+        }
+        const title = sanitizeFilename(rawTitle, 'Untitled Conversation', 130);
+        const id = sanitizeFilename((convData && (convData.conversation_id || convData.id)) || fallbackId || Math.random().toString(36).slice(2, 10), 'conv', 48);
+        const stamp = formatFileStamp(convData && convData.create_time);
+        return `${title}_${id}_${stamp}`;
+    }
+
+    function allocateUniqueStem(usedStems, folderKey, baseStem) {
+        let candidate = baseStem;
+        let counter = 2;
+        while (usedStems.has(`${folderKey}/${candidate}`.toLowerCase()) || candidate.toLowerCase() === '_export-report') {
+            candidate = `${baseStem}_${counter++}`;
+        }
+        usedStems.add(`${folderKey}/${candidate}`.toLowerCase());
+        return candidate;
     }
 
     function normalizeProject(item) {
@@ -448,10 +735,11 @@
         if (!value) return null;
         const id = value.id || value.conversation_id;
         if (!id) return null;
+        const rawTime = value.update_time ?? value.updated_time ?? value.updated_at ?? value.update_at ?? value.create_time ?? 0;
         return {
             id: String(id),
             title: value.title || 'Untitled Conversation',
-            updatedAt: value.update_time || value.updated_time || value.updated_at || value.update_at || value.create_time || 0
+            updatedAt: toTimestampMs(rawTime) || 0
         };
     }
 
@@ -463,7 +751,17 @@
 
         while (true) {
             const query = cursor ? `?cursor=${encodeURIComponent(cursor)}` : '';
-            const data = await requestJson(`/backend-api/gizmos/snorlax/sidebar${query}`, { headers }, '获取项目列表失败');
+            const response = await fetchWithRetry(`/backend-api/gizmos/snorlax/sidebar${query}`, { headers });
+            if (!response.ok) {
+                if (!cursor && [403, 404].includes(response.status)) {
+                    console.warn(`[ChatGPT Exporter] Projects endpoint unavailable (${response.status}), skipping projects.`);
+                    break;
+                }
+                const error = new Error(`获取项目列表失败 (${response.status})`);
+                error.status = response.status;
+                throw error;
+            }
+            const data = await response.json();
             const items = data.items || data.gizmos || data.projects || [];
             for (const item of items) {
                 const project = normalizeProject(item);
@@ -478,30 +776,55 @@
         return Array.from(projects.values());
     }
 
-    async function collectRootConversations(headers, rootLimit) {
+    async function collectRootConversations(headers, rootLimit, excludeIds = new Set()) {
         const map = new Map();
         const perBucketLimit = Number.isFinite(rootLimit) ? Math.max(1, rootLimit) : Infinity;
 
         for (const isArchived of [false, true]) {
             let offset = 0;
             let bucketCount = 0;
+            const seenInBucket = new Set();
             while (true) {
                 const remaining = Number.isFinite(perBucketLimit) ? Math.max(1, perBucketLimit - bucketCount) : PAGE_LIMIT;
-                const pageLimit = Math.min(PAGE_LIMIT, remaining);
+                const pageLimit = Number.isFinite(perBucketLimit)
+                    ? Math.min(PAGE_LIMIT, Math.max(remaining, Math.min(PAGE_LIMIT, excludeIds.size + remaining)))
+                    : PAGE_LIMIT;
                 const url = `/backend-api/conversations?offset=${offset}&limit=${pageLimit}&order=updated${isArchived ? '&is_archived=true' : ''}`;
                 const data = await requestJson(url, { headers }, '列举项目外对话失败');
-                const items = data.items || [];
+                const items = Array.isArray(data.items) ? data.items : [];
                 if (!items.length) break;
+
+                let newInPage = 0;
                 for (const item of items) {
                     const meta = normalizeConversationMeta(item);
                     if (!meta) continue;
+                    if (!seenInBucket.has(meta.id)) {
+                        seenInBucket.add(meta.id);
+                        newInPage++;
+                    }
+                    if (excludeIds.has(meta.id)) continue;
                     const existing = map.get(meta.id);
-                    if (!existing || meta.updatedAt > existing.updatedAt) map.set(meta.id, { ...meta, source: 'root', isArchived });
-                    bucketCount++;
+                    if (!existing) bucketCount++;
+                    if (!existing || meta.updatedAt > existing.updatedAt) {
+                        map.set(meta.id, { ...meta, source: 'root', isArchived });
+                    }
                 }
+
                 offset += items.length;
+                if (newInPage === 0) break;
                 if (Number.isFinite(perBucketLimit) && bucketCount >= perBucketLimit) break;
-                if (items.length < pageLimit) break;
+
+                const effectiveLimit = Number.isFinite(data.limit) && data.limit > 0
+                    ? Math.min(pageLimit, data.limit)
+                    : pageLimit;
+                const hasMore = typeof data.has_more === 'boolean'
+                    ? data.has_more
+                    : typeof data.hasMore === 'boolean'
+                        ? data.hasMore
+                        : Number.isFinite(data.total) && data.total > 0
+                            ? offset < data.total
+                            : items.length >= effectiveLimit;
+                if (!hasMore) break;
             }
         }
 
@@ -519,28 +842,57 @@
             error.status = response.status;
             throw error;
         }
-        return response.json();
+        try {
+            return await response.json();
+        } catch (_) {
+            throw new Error('列举项目对话失败：响应不是有效 JSON');
+        }
     }
 
-    async function collectProjectConversations(headers, workspaceId) {
+    async function collectProjectConversations(headers, workspaceId, scanFailures = []) {
         const map = new Map();
-        const projects = await getProjects(workspaceId);
+        let projects = [];
+        try {
+            projects = await getProjects(workspaceId);
+        } catch (error) {
+            console.warn('[ChatGPT Exporter] failed to list projects', error);
+            scanFailures.push({
+                id: 'projects-sidebar',
+                title: 'Projects Sidebar',
+                source: 'project',
+                project: null,
+                reason: error && error.message ? error.message : String(error)
+            });
+            return [];
+        }
+
         for (const project of projects) {
             let cursor = null;
             const seenCursors = new Set();
-            while (true) {
-                const data = await fetchProjectConversationPage(project.id, cursor, headers);
-                const items = data.items || data.conversations || [];
-                for (const item of items) {
-                    const meta = normalizeConversationMeta(item);
-                    if (!meta) continue;
-                    map.set(meta.id, { ...meta, source: 'project', projectId: project.id, projectTitle: project.title });
+            try {
+                while (true) {
+                    const data = await fetchProjectConversationPage(project.id, cursor, headers);
+                    const items = data.items || data.conversations || [];
+                    for (const item of items) {
+                        const meta = normalizeConversationMeta(item);
+                        if (!meta) continue;
+                        map.set(meta.id, { ...meta, source: 'project', projectId: project.id, projectTitle: project.title });
+                    }
+                    const nextCursor = data.next_cursor ?? data.cursor ?? null;
+                    const hasMore = data.has_more ?? data.hasMore ?? Boolean(nextCursor);
+                    if (!hasMore || !nextCursor || seenCursors.has(String(nextCursor))) break;
+                    seenCursors.add(String(nextCursor));
+                    cursor = String(nextCursor);
                 }
-                const nextCursor = data.next_cursor ?? data.cursor ?? null;
-                const hasMore = data.has_more ?? data.hasMore ?? Boolean(nextCursor);
-                if (!hasMore || !nextCursor || seenCursors.has(String(nextCursor))) break;
-                seenCursors.add(String(nextCursor));
-                cursor = String(nextCursor);
+            } catch (error) {
+                console.warn('[ChatGPT Exporter] failed to scan project', project.id, error);
+                scanFailures.push({
+                    id: project.id,
+                    title: project.title,
+                    source: 'project',
+                    project: project.title,
+                    reason: error && error.message ? error.message : String(error)
+                });
             }
         }
         return Array.from(map.values()).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
@@ -548,14 +900,16 @@
 
     async function collectConversationsMeta(workspaceId, includeProjects, rootLimit) {
         const headers = buildHeaders(workspaceId);
-        const rootAll = await collectRootConversations(headers, rootLimit);
-        const rootMeta = Number.isFinite(rootLimit) ? rootAll.slice(0, rootLimit) : rootAll;
-        const projectMeta = includeProjects ? await collectProjectConversations(headers, workspaceId) : [];
-
+        const scanFailures = [];
+        const projectMeta = includeProjects ? await collectProjectConversations(headers, workspaceId, scanFailures) : [];
         const projectIds = new Set(projectMeta.map(item => item.id));
+        const rootAll = await collectRootConversations(headers, rootLimit, projectIds);
+        const rootMeta = Number.isFinite(rootLimit) ? rootAll.slice(0, rootLimit) : rootAll;
+
         return {
             rootMeta: rootMeta.filter(item => !projectIds.has(item.id)),
-            projectMeta
+            projectMeta,
+            scanFailures
         };
     }
 
@@ -624,17 +978,20 @@
 
         button.disabled = true;
         try {
+            if (typeof JSZip !== 'function') throw new Error('JSZip 库未能加载，请检查网络连接或广告/脚本拦截器设置后刷新页面重试。');
             if (!await ensureAccessToken()) return;
             adaptiveDelay = BASE_DELAY;
             nextRequestAt = 0;
             setState('loading', '扫描中…', 3);
 
-            const { rootMeta, projectMeta } = await collectConversationsMeta(workspaceId, includeProjects, limit);
+            const { rootMeta, projectMeta, scanFailures } = await collectConversationsMeta(workspaceId, includeProjects, limit);
             const exportList = rootMeta.concat(projectMeta);
-            if (!exportList.length) throw new Error('未找到符合条件的会话。');
+            if (!exportList.length && !scanFailures.length) throw new Error('未找到符合条件的会话。');
+            if (!exportList.length && scanFailures.length) throw new Error(`未找到可导出的会话（${scanFailures[0].reason}）。`);
 
             const zip = new JSZip();
-            const failures = [];
+            const failures = [...scanFailures];
+            const usedStems = new Set();
             let exported = 0;
 
             for (let index = 0; index < exportList.length; index++) {
@@ -644,10 +1001,14 @@
                 try {
                     const convData = await getConversation(meta.id, workspaceId);
                     if (!convData || !convData.mapping) throw new Error('对话数据缺少 mapping');
-                    const folder = meta.source === 'project' && meta.projectTitle ? zip.folder(sanitizeFilename(meta.projectTitle)) : zip;
-                    if (formats.json) folder.file(generateUniqueFilename(convData, 'json'), JSON.stringify(convData, null, 2));
-                    if (formats.markdown) folder.file(generateUniqueFilename(convData, 'md'), convertToMarkdown(convData));
-                    if (formats.html) folder.file(generateUniqueFilename(convData, 'html'), convertToHTML(convData));
+                    const folderName = meta.source === 'project' && meta.projectTitle
+                        ? sanitizeFilename(meta.projectTitle, 'Project', 120)
+                        : '';
+                    const folder = folderName ? zip.folder(folderName) : zip;
+                    const stem = allocateUniqueStem(usedStems, folderName, generateBaseStem(convData, meta.id));
+                    if (formats.json) folder.file(`${stem}.json`, JSON.stringify(convData, null, 2));
+                    if (formats.markdown) folder.file(`${stem}.md`, convertToMarkdown(convData));
+                    if (formats.html) folder.file(`${stem}.html`, convertToHTML(convData));
                     exported++;
                 } catch (error) {
                     console.warn('[ChatGPT Exporter] skipped conversation', meta.id, error);
@@ -659,6 +1020,10 @@
                         reason: error && error.message ? error.message : String(error)
                     });
                 }
+            }
+
+            if (exported === 0 && failures.length > 0) {
+                throw new Error(`全部 ${exportList.length} 条会话均导出失败（首条原因：${failures[0].reason}）`);
             }
 
             const report = buildExportReport(VERSION, exportList.length, exported, failures);
@@ -674,11 +1039,12 @@
 
             setState('loading', '打包…', 94);
             const blob = await zip.generateAsync({ type: 'blob', compression: 'DEFLATE', compressionOptions: { level: 6 } });
-            const date = new Date().toISOString().slice(0, 10);
+            const now = new Date();
+            const date = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
             const rootSuffix = Number.isFinite(limit) ? `recentRoot_${rootMeta.length}` : 'full';
             const projectSuffix = includeProjects ? 'with_projects' : 'no_projects';
             const filename = mode === 'team'
-                ? `chatgpt_team_backup_${sanitizeFilename(workspaceId || 'workspace')}_${date}_${rootSuffix}_${projectSuffix}.zip`
+                ? `chatgpt_team_backup_${sanitizeFilename(workspaceId || 'workspace', 'workspace', 64)}_${date}_${rootSuffix}_${projectSuffix}.zip`
                 : `chatgpt_personal_backup_${date}_${rootSuffix}_${projectSuffix}.zip`;
             downloadFile(blob, filename);
 
@@ -787,15 +1153,50 @@
         injectStyles();
         const button = document.createElement('button');
         button.id = 'gpt-rescue-btn';
+        button.type = 'button';
         button.title = `ChatGPT Exporter Beta ${VERSION}`;
         button.innerHTML = `<span class="btn-icon">${ICON_DOWNLOAD}</span><span class="btn-label">Export</span>`;
         button.onclick = showExportDialog;
         document.body.appendChild(button);
     }
 
-    const observer = new MutationObserver(ensureButton);
-    observer.observe(document.documentElement, { childList: true, subtree: true });
-    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', ensureButton, { once: true });
-    else ensureButton();
-    setInterval(ensureButton, 5000);
+    let ensureScheduled = false;
+    function scheduleEnsureButton() {
+        if (ensureScheduled) return;
+        ensureScheduled = true;
+        requestAnimationFrame(() => {
+            ensureScheduled = false;
+            ensureButton();
+        });
+    }
+
+    let observedBody = null;
+    const bodyObserver = new MutationObserver(() => {
+        if (!document.getElementById('gpt-rescue-btn')) scheduleEnsureButton();
+    });
+    const rootObserver = new MutationObserver(() => {
+        if (document.body && document.body !== observedBody) {
+            observedBody = document.body;
+            bodyObserver.disconnect();
+            bodyObserver.observe(document.body, { childList: true });
+        }
+        if (!document.getElementById('gpt-rescue-btn')) scheduleEnsureButton();
+    });
+
+    if (document.documentElement) {
+        rootObserver.observe(document.documentElement, { childList: true });
+    }
+    if (document.body) {
+        observedBody = document.body;
+        bodyObserver.observe(document.body, { childList: true });
+        ensureButton();
+    } else if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', () => {
+            if (document.body && document.body !== observedBody) {
+                observedBody = document.body;
+                bodyObserver.observe(document.body, { childList: true });
+            }
+            ensureButton();
+        }, { once: true });
+    }
 })();
