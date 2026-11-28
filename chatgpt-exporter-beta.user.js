@@ -52,7 +52,8 @@
         let out = '';
         let bytes = 0;
         for (const ch of cleaned) {
-            const chBytes = UTF8_ENCODER ? UTF8_ENCODER.encode(ch).length : (ch.codePointAt(0) > 0x7F ? 3 : 1);
+            const cp = ch.codePointAt(0);
+            const chBytes = UTF8_ENCODER ? UTF8_ENCODER.encode(ch).length : (cp > 0xFFFF ? 4 : (cp > 0x7F ? 3 : 1));
             if (bytes + chBytes > maxBytes) break;
             out += ch;
             bytes += chBytes;
@@ -505,22 +506,38 @@
     function renderInlineMarkdown(input) {
         let text = String(input == null ? '' : input).replace(/\x00/g, '');
         const tokens = [];
-        const token = html => {
+        const token = (html, altText = '') => {
             const id = tokens.length;
-            tokens.push(html);
+            tokens.push({ html, altText });
             return `\x00UETOKEN_${id}\x00`;
         };
+        const resolveHtml = str => str.replace(/\x00UETOKEN_(\d+)\x00/g, (_, idx) => tokens[Number(idx)]?.html || '');
+        const resolveAlt = str => str.replace(/\x00UETOKEN_(\d+)\x00/g, (_, idx) => tokens[Number(idx)]?.altText || '');
 
-        text = text.replace(/(`+)([^\n]*?)\1/g, (_, _ticks, code) => token(`<code>${escapeHtml(code)}</code>`));
-        text = text.replace(/\\\(([^\n]+?)\\\)/g, (_, math) => token(`<span class="math-inline">${escapeHtml(math)}</span>`));
-        text = text.replace(/(^|[^$\\])\$(?!\s)([^$\n]*?[^\s$\\])\$(?![0-9$])/g, (_, prefix, math) => `${prefix}${token(`<span class="math-inline">${escapeHtml(math)}</span>`)}`);
-        text = text.replace(/(^|[^$\\])\$([^\s$\\])\$(?![0-9$])/g, (_, prefix, math) => `${prefix}${token(`<span class="math-inline">${escapeHtml(math)}</span>`)}`);
+        text = text.replace(/(`+)([^\n]*?)\1/g, (_, _ticks, code) => {
+            const esc = escapeHtml(code);
+            return token(`<code>${esc}</code>`, esc);
+        });
+        text = text.replace(/\\\(([^\n]+?)\\\)/g, (_, math) => {
+            const esc = escapeHtml(math);
+            return token(`<span class="math-inline">${esc}</span>`, esc);
+        });
+        text = text.replace(/(^|[^$\\])\$(?!\s)([^$\n]*?[^\s$\\])\$(?![0-9$])/g, (_, prefix, math) => {
+            const esc = escapeHtml(math);
+            return `${prefix}${token(`<span class="math-inline">${esc}</span>`, esc)}`;
+        });
+        text = text.replace(/(^|[^$\\])\$([^\s$\\])\$(?![0-9$])/g, (_, prefix, math) => {
+            const esc = escapeHtml(math);
+            return `${prefix}${token(`<span class="math-inline">${esc}</span>`, esc)}`;
+        });
         text = escapeHtml(text);
-        text = text.replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+&quot;.*?&quot;)?\)/g, (_, alt, url) => token(`<img src="${safeUrl(url)}" alt="${alt}" loading="lazy">`));
-        text = text.replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+&quot;.*?&quot;)?\)/g, (_, label, url) => token(`<a href="${safeUrl(url)}" target="_blank" rel="noreferrer noopener">${applyInlineEmphasis(label)}</a>`));
+        text = text.replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+&quot;.*?&quot;)?\)/g, (_, alt, url) => {
+            const cleanAlt = resolveAlt(alt);
+            return token(`<img src="${safeUrl(url)}" alt="${cleanAlt}" loading="lazy">`, cleanAlt);
+        });
+        text = text.replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+&quot;.*?&quot;)?\)/g, (_, label, url) => token(`<a href="${safeUrl(url)}" target="_blank" rel="noreferrer noopener">${resolveHtml(applyInlineEmphasis(label))}</a>`));
         text = applyInlineEmphasis(text);
-        text = text.replace(/\x00UETOKEN_(\d+)\x00/g, (_, index) => tokens[Number(index)] || '');
-        return text;
+        return resolveHtml(text);
     }
 
     function splitTableRow(line) {

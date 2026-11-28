@@ -79,7 +79,7 @@
   - 加粗、斜体、删除线
   - 数学公式记号保留为更清晰的可读样式
   - 支持浅色 / 深色系统主题
-  - Beta.3 进一步修正行内代码、数学记号、链接和图片在 Markdown 后处理时被误解析的问题
+  - Beta.4 进一步加固链接/图片 URL 安全并支持嵌套行内代码、数学公式与可点击图片的正确渲染
 
 - 🧵 **对话线程解析增强**
   - 有 `current_node` 时沿父节点还原当前可见线程
@@ -228,7 +228,7 @@ File: [`chatgpt-exporter-beta.user.js`](https://github.com/zjt666666zjt/ChatGPT_
   - Bold, italic, and strikethrough text
   - More readable preservation of math notation
   - Light / dark system theme support
-  - Beta.3 further fixes cases where inline code, math notation, links, and images could be misinterpreted during Markdown post-processing
+  - Beta.4 further hardens link/image URL safety and properly renders nested inline code, math notation, and linked images
 
 - 🧵 **Conversation thread reconstruction**
   - Follows parent links from `current_node` when available
